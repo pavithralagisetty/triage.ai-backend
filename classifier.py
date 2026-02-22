@@ -1,80 +1,81 @@
-import google.generativeai as genai
-import json
+from google import genai
+import re
 import logging
 from config import GEMINI_API_KEY
 
 log = logging.getLogger("classifier")
 
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel("gemini-1.5-flash")
-
-PRIORITY_DEFINITIONS = """
-P0 - Critical: Passenger in immediate distress or time-critical situation with no alternatives.
-  Examples: Stranded at airport with flight leaving <2 hours, unaccompanied minor issue, medical emergency affecting travel.
-
-P1 - High: Urgent issue requiring prompt attention but not immediate danger.
-  Examples: Flight cancelled (departure tomorrow), lost baggage with essentials, missed connection needing rebooking, group booking (10+) disrupted.
-
-P2 - Medium: Issue needs resolution but no immediate time pressure.
-  Examples: Flight change request for next week, seat upgrade, refund status, name correction.
-
-P3 - Low: General inquiry, no urgency.
-  Examples: Flight status, baggage policy, loyalty program question, check-in help.
-"""
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 async def classify_call(summary: str, transcript: list[dict]) -> dict:
     """
     Classify a call using Gemini Flash.
-    Returns: {"priority": "P0"|"P1"|"P2"|"P3", "issue_type": "short label"}
+    Returns: {"priority": "P0"|"P1"|"P2"|"P3", "issue_type": "short label", "summary": "brief summary"}
     """
-    transcript_text = "\n".join(
-        f"{e.get('role', 'unknown').upper()}: {e.get('message', '')}"
-        for e in transcript
-    )
+    prompt = f"""
+You are an airline emergency triage classifier.
 
-    prompt = f"""You are a call triage classifier for an airline customer support system.
+You MUST strictly determine urgency using the rules below.
+Do NOT default to P2 unless no urgency indicators are present.
 
-Priority levels:
-{PRIORITY_DEFINITIONS}
+STEP 1 — Identify urgency signals:
+- Is the flight within 2 hours?
+- Is the passenger stranded?
+- Is there a safety risk?
+- Is travel today?
+- Is this a refund/complaint only?
+- Is this future planning?
 
-Call Summary: {summary}
+STEP 2 — Map to priority:
 
-Transcript:
-{transcript_text}
+P0 = Flight in next 2 hours OR safety risk OR stranded passenger
+P1 = Same-day travel disruption OR missed connection OR urgent booking issue
+P2 = Non-urgent cancellations, rebooking, baggage, seat/date changes
+P3 = General information, feedback, future travel planning, enquiry
 
-Classify this call. Respond ONLY with valid JSON in this exact format:
-{{"priority": "P0", "issue_type": "Flight Cancellation — Stranded at JFK"}}
+STRICT RULES:
+- If travel is TODAY → minimum P1
+- If within 2 hours → P0
+- If cancellation but travel >24h away → P2
+- When between two levels → choose HIGHER urgency
+- Assign ONLY one priority: P0, P1, P2, or P3
 
-Rules:
-- priority must be exactly one of: P0, P1, P2, P3
-- issue_type should be a short, descriptive label (max 60 chars)
-- Do not include any other text, just the JSON object"""
+CONVERSATION SUMMARY:
+{summary}
 
-    log.info(f"Sending call to Gemini Flash for classification (summary length: {len(summary)} chars, transcript lines: {len(transcript)})...")
+OUTPUT FORMAT (no extra text):
+Title: <clear specific issue, not generic>
+Priority: <P0|P1|P2|P3>
+Summary: brief summary of the issue (1-2 sentences)
+"""
+
+    log.info(f"Sending call to Gemini Flash for classification (summary: {len(summary)} chars)...")
     try:
-        response = model.generate_content(prompt)
+        response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         text = response.text.strip()
         log.debug(f"Gemini raw response: {text}")
 
-        # Strip markdown code fences if present
-        if text.startswith("```"):
-            parts = text.split("```")
-            text = parts[1] if len(parts) > 1 else text
-            if text.startswith("json"):
-                text = text[4:]
+        # Parse structured text output
+        title_match    = re.search(r"^Title:\s*(.+)$", text, re.MULTILINE)
+        priority_match = re.search(r"^Priority:\s*(P[0-3])$", text, re.MULTILINE)
+        summary_match  = re.search(r"^Summary:\s*(.+)$", text, re.MULTILINE | re.DOTALL)
 
-        result = json.loads(text.strip())
+        issue_type = title_match.group(1).strip() if title_match else "General Inquiry"
+        priority   = priority_match.group(1).strip() if priority_match else "P2"
+        ai_summary = summary_match.group(1).strip() if summary_match else summary
 
-        if result.get("priority") not in ["P0", "P1", "P2", "P3"]:
-            log.warning(f"Invalid priority from Gemini: '{result.get('priority')}', defaulting to P2.")
-            result["priority"] = "P2"
-        if not result.get("issue_type"):
-            result["issue_type"] = "General Inquiry"
+        # Clamp issue_type to 60 chars
+        if len(issue_type) > 60:
+            issue_type = issue_type[:57] + "..."
 
-        log.info(f"Classification result — Priority: {result['priority']} | Issue: {result['issue_type']}")
-        return result
+        if priority not in ("P0", "P1", "P2", "P3"):
+            log.warning(f"Invalid priority from Gemini: '{priority}', defaulting to P2.")
+            priority = "P2"
+
+        log.info(f"Classification — Priority: {priority} | Title: {issue_type}")
+        return {"priority": priority, "issue_type": issue_type, "summary": ai_summary}
 
     except Exception as e:
         log.error(f"Classifier error: {e}. Defaulting to P2 / General Inquiry.")
-        return {"priority": "P2", "issue_type": "General Inquiry"}
+        return {"priority": "P2", "issue_type": "General Inquiry", "summary": summary}

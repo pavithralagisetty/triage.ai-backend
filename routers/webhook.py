@@ -4,8 +4,24 @@ from bson import ObjectId
 import hmac
 import hashlib
 import logging
+import json
+from pathlib import Path
 
-from models import ElevenLabsWebhookPayload
+WEBHOOK_LOG_FILE = Path(__file__).parent.parent / "logs" / "webhook_data.txt"
+WEBHOOK_LOG_FILE.parent.mkdir(exist_ok=True)
+
+def log_raw_data(data):
+    from datetime import timedelta
+    est = timezone(timedelta(hours=-5))
+    timestamp = datetime.now(est).strftime("%Y-%m-%d %H:%M:%S EST")
+    with open(WEBHOOK_LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(f"\n{'='*60}\n")
+        f.write(f"TIMESTAMP: {timestamp}\n")
+        f.write(f"{'='*60}\n")
+        f.write(json.dumps(data.model_dump(), indent=2, default=str))
+        f.write("\n")
+
+from models import ElevenLabsWebhookPayload, ElevenLabsData
 from database import get_db
 from classifier import classify_call
 from websocket_manager import manager
@@ -29,19 +45,40 @@ async def elevenlabs_webhook(request: Request, payload: ElevenLabsWebhookPayload
     """
     Receive ElevenLabs post-call summary, classify with Gemini Flash,
     save to MongoDB, and broadcast to dashboard via WebSocket.
+    Accepts both wrapped (real ElevenLabs) and unwrapped (Postman testing) formats.
     """
 
-    log.info(f"Webhook received — conversation_id: {payload.data.conversation_id}")
+    # Handle both formats:
+    # Wrapped:   {"type": "...", "data": {...}}  ← real ElevenLabs
+    # Unwrapped: {"agent_id": ..., "conversation_id": ...}  ← Postman testing
+    if payload.data is not None:
+        data = payload.data
+    else:
+        raw = await request.json()
+        data = ElevenLabsData(**raw)
+
+    log.info(f"Webhook received — conversation_id: {data.conversation_id}")
 
     # Signature verification skipped for hackathon demo (trusted ElevenLabs source)
     log.info("Webhook signature check skipped (demo mode).")
-
-    data = payload.data
-
-    # Extract caller number
+    log_raw_data(data)
+    log.info(f"Raw webhook data written to {WEBHOOK_LOG_FILE}")
+    # Extract caller number — check all possible locations in order
     caller_number = "+10000000000"
-    if data.metadata and data.metadata.phone_number:
-        caller_number = data.metadata.phone_number
+    try:
+        dynamic_vars = data.conversation_initiation_client_data.get("dynamic_variables", {})
+        systemcaller_id = dynamic_vars.get("systemcaller_id", "")
+        if systemcaller_id and systemcaller_id.startswith("+"):
+            caller_number = systemcaller_id
+    except Exception:
+        pass
+    if caller_number == "+10000000000":
+        if data.metadata and data.metadata.phone_call and data.metadata.phone_call.external_number:
+            caller_number = data.metadata.phone_call.external_number
+        elif data.user_id and data.user_id.startswith("+"):
+            caller_number = data.user_id
+        elif data.metadata and data.metadata.phone_number:
+            caller_number = data.metadata.phone_number
     log.info(f"Caller number: {caller_number}")
 
     # Extract summary
@@ -66,7 +103,7 @@ async def elevenlabs_webhook(request: Request, payload: ElevenLabsWebhookPayload
         "_id": ObjectId(),
         "priority": classification["priority"],
         "issue_type": classification["issue_type"],
-        "summary": summary or "No summary available.",
+        "summary": classification.get("summary") or summary or "No summary available.",
         "caller_number": caller_number,
         "timestamp": now,
         "manually_reordered": False,
